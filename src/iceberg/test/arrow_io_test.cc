@@ -20,11 +20,13 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <arrow/filesystem/localfs.h>
+#include <arrow/io/interfaces.h>
 #include <arrow/result.h>
 #include <arrow/status.h>
 #include <gtest/gtest.h>
@@ -342,6 +344,66 @@ class LocalFileIOTest : public TempFileTestBase {
   std::shared_ptr<iceberg::FileIO> file_io_;
   std::string temp_filepath_;
 };
+
+TEST_F(LocalFileIOTest, UnhintedInputHandleReflectsOverwrite) {
+  ASSERT_THAT(file_io_->WriteFile(temp_filepath_, "abc"), IsOk());
+  ICEBERG_UNWRAP_OR_FAIL(auto file, file_io_->NewInputFile(temp_filepath_));
+  ASSERT_THAT(file->Size(), HasValue(::testing::Eq(3)));
+
+  ASSERT_THAT(file_io_->WriteFile(temp_filepath_, "abcdef"), IsOk());
+  ICEBERG_UNWRAP_OR_FAIL(auto size, file->Size());
+  EXPECT_EQ(size, 6);
+  ICEBERG_UNWRAP_OR_FAIL(auto stream, file->Open());
+  std::string bytes(static_cast<size_t>(size), '\0');
+  EXPECT_THAT(stream->Read(std::as_writable_bytes(std::span(bytes))),
+              HasValue(::testing::Eq(6)));
+  EXPECT_EQ(bytes, "abcdef");
+  EXPECT_THAT(stream->Close(), IsOk());
+}
+
+TEST_F(LocalFileIOTest, UsesFileInfoAndClosesTemporaryInputsWhenStatFails) {
+  class TrackingFileSystem : public ::arrow::fs::LocalFileSystem {
+   public:
+    using LocalFileSystem::GetFileInfo;
+    using LocalFileSystem::OpenInputFile;
+    ::arrow::Result<::arrow::fs::FileInfo> GetFileInfo(const std::string& path) override {
+      ++stats;
+      if (fail_stat) {
+        return ::arrow::Status::IOError("stat unavailable");
+      }
+      return LocalFileSystem::GetFileInfo(path);
+    }
+    ::arrow::Result<std::shared_ptr<::arrow::io::RandomAccessFile>> OpenInputFile(
+        const ::arrow::fs::FileInfo& info) override {
+      sizes.push_back(info.size());
+      ARROW_ASSIGN_OR_RAISE(auto file, LocalFileSystem::OpenInputFile(info.path()));
+      opened.push_back(file);
+      return file;
+    }
+    bool fail_stat = false;
+    int stats = 0;
+    std::vector<int64_t> sizes;
+    std::vector<std::shared_ptr<::arrow::io::RandomAccessFile>> opened;
+  };
+  ASSERT_THAT(file_io_->WriteFile(temp_filepath_, "file"), IsOk());
+  auto fs = std::make_shared<TrackingFileSystem>();
+  arrow::ArrowFileSystemFileIO storage(fs);
+  ICEBERG_UNWRAP_OR_FAIL(auto file, storage.NewInputFile(temp_filepath_));
+  EXPECT_THAT(file->Size(), HasValue(::testing::Eq(4)));
+  ASSERT_TRUE(fs->opened.empty());
+
+  fs->fail_stat = true;
+  EXPECT_THAT(file->Size(), HasValue(::testing::Eq(4)));
+  ASSERT_THAT(file_io_->WriteFile(temp_filepath_, "longer"), IsOk());
+  EXPECT_THAT(file->Size(), HasValue(::testing::Eq(6)));
+  ASSERT_EQ(fs->opened.size(), 2);
+  EXPECT_TRUE(fs->opened[0]->closed());
+  EXPECT_TRUE(fs->opened[1]->closed());
+  ICEBERG_UNWRAP_OR_FAIL(auto stream, file->Open());
+  EXPECT_EQ(fs->stats, 3);
+  EXPECT_THAT(fs->sizes, ::testing::Each(::arrow::fs::kNoSize));
+  EXPECT_THAT(stream->Close(), IsOk());
+}
 
 TEST_F(LocalFileIOTest, ReadWriteFile) {
   auto read_res = file_io_->ReadFile(temp_filepath_, std::nullopt);
