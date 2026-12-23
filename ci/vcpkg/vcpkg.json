@@ -1,6 +1,6 @@
 {
   "name": "iceberg-cpp-ci",
-  "builtin-baseline": "5e7b2816be2a4e2046bab384277689402e32f2c9",
+  "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",
   "dependencies": [
     {
       "name": "arrow",
