@@ -30,6 +30,8 @@ header:
     - 'LICENSE'
     - 'NOTICE'
     - 'requirements.txt'
+    # The vcpkg manifest is JSON, which license-eye cannot parse for headers.
+    - 'ci/vcpkg/vcpkg.json'
     - 'src/iceberg/compat/expected.h'
     - 'src/iceberg/util/murmurhash3_internal.*'
     - 'src/iceberg/test/resources/**'
