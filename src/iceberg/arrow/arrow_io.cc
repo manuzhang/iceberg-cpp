@@ -414,28 +414,39 @@ class ArrowPositionOutputStream : public PositionOutputStream {
 class ArrowInputFile : public InputFile {
  public:
   ArrowInputFile(std::shared_ptr<::arrow::fs::FileSystem> fs, std::string location,
-                 std::string path, std::optional<int64_t> file_size)
+                 std::string path, std::optional<int64_t> size_hint)
       : fs_(std::move(fs)),
         location_(std::move(location)),
         path_(std::move(path)),
-        file_size_(file_size) {}
+        size_hint_(size_hint) {}
 
   std::string_view location() const override { return location_; }
 
   Result<int64_t> Size() const override {
-    if (file_size_.has_value()) {
-      return *file_size_;
+    if (size_hint_) {
+      return *size_hint_;
+    }
+    auto info = fs_->GetFileInfo(path_);
+    if (info.ok() && info->IsFile() && info->size() >= 0) {
+      return info->size();
     }
     ::arrow::fs::FileInfo file_info(path_, ::arrow::fs::FileType::File);
     ICEBERG_ARROW_ASSIGN_OR_RETURN(auto input, fs_->OpenInputFile(file_info));
-    ICEBERG_ARROW_ASSIGN_OR_RETURN(auto size, input->GetSize());
-    return size;
+    auto size = input->GetSize();
+    auto closed = input->Close();
+    if (!size.ok() && !closed.ok()) {
+      ICEBERG_ARROW_RETURN_NOT_OK(size.status().WithMessage(
+          size.status().message(), "; close also failed: ", closed.ToString()));
+    }
+    ICEBERG_ARROW_RETURN_NOT_OK(size.status());
+    ICEBERG_ARROW_RETURN_NOT_OK(closed);
+    return *size;
   }
 
   Result<std::unique_ptr<SeekableInputStream>> Open() override {
     ::arrow::fs::FileInfo file_info(path_, ::arrow::fs::FileType::File);
-    if (file_size_.has_value()) {
-      file_info.set_size(*file_size_);
+    if (size_hint_) {
+      file_info.set_size(*size_hint_);
     }
     ICEBERG_ARROW_ASSIGN_OR_RETURN(auto input, fs_->OpenInputFile(file_info));
     return std::make_unique<ArrowSeekableInputStream>(std::move(input));
@@ -445,7 +456,7 @@ class ArrowInputFile : public InputFile {
   std::shared_ptr<::arrow::fs::FileSystem> fs_;
   std::string location_;
   std::string path_;
-  std::optional<int64_t> file_size_;
+  const std::optional<int64_t> size_hint_;
 };
 
 class ArrowOutputFile : public OutputFile {
