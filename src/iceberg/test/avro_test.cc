@@ -568,6 +568,27 @@ class AvroReaderParameterizedTest : public AvroReaderTest,
     skip_datum_ = GetParam();
   }
 
+  void CreateFileWithUnmappedColumn() {
+    const auto file_schema = ::avro::compileJsonSchemaFromString(R"({
+      "type": "record", "name": "row",
+      "fields": [{"name": "id", "type": "int"},
+                 {"name": "tags", "type": {"type": "array", "items": "string"}},
+                 {"name": "name", "type": "string"}]
+    })");
+    temp_avro_file_ = CreateNewTempFilePathWithSuffix(".avro");
+    file_io_ = arrow::ArrowFileSystemFileIO::MakeLocalFileIO();
+    ::avro::DataFileWriter<::avro::GenericDatum> writer(temp_avro_file_.c_str(),
+                                                        file_schema);
+    ::avro::GenericDatum row(file_schema);
+    auto& record = row.value<::avro::GenericRecord>();
+    record.fieldAt(0).value<int32_t>() = 1;
+    record.fieldAt(1).value<::avro::GenericArray>().value().emplace_back(
+        std::string("unused"));
+    record.fieldAt(2).value<std::string>() = "Alice";
+    writer.write(row);
+    writer.close();
+  }
+
   Result<std::unique_ptr<Reader>> OpenWithPartitionValues(
       std::vector<SchemaField> fields, std::unordered_map<int32_t, Literal> values) {
     ReaderOptions options{.path = temp_avro_file_,
@@ -578,6 +599,46 @@ class AvroReaderParameterizedTest : public AvroReaderTest,
     return ReaderFactoryRegistry::Open(FileFormatType::kAvro, options);
   }
 };
+
+TEST_P(AvroReaderParameterizedTest, ReadWithNameMappingWithoutFieldIds) {
+  CreateFileWithUnmappedColumn();
+  auto schema = std::make_shared<Schema>(
+      std::vector<SchemaField>{SchemaField::MakeOptional(2, "full_name", string()),
+                               SchemaField::MakeRequired(1, "id", int32())});
+  ReaderOptions options{.path = temp_avro_file_, .io = file_io_, .projection = schema};
+  options.properties.Set(ReaderProperties::kAvroSkipDatum, skip_datum_);
+  auto no_mapping = ReaderFactoryRegistry::Open(FileFormatType::kAvro, options);
+  ASSERT_THAT(no_mapping, IsError(ErrorKind::kInvalidSchema));
+  EXPECT_THAT(no_mapping, HasErrorMessage("no field IDs and no name mapping"));
+
+  // The unmapped list is between the two projected fields in the file.
+  options.name_mapping = NameMapping::Make({
+      MappedField{.names = {"id"}, .field_id = 1},
+      MappedField{.names = {"name", "full_name"}, .field_id = 2},
+  });
+  ICEBERG_UNWRAP_OR_FAIL(auto reader,
+                         ReaderFactoryRegistry::Open(FileFormatType::kAvro, options));
+  ASSERT_NO_FATAL_FAILURE(VerifyNextBatch(*reader, R"([["Alice", 1]])"));
+  VerifyExhausted(*reader);
+}
+
+TEST_P(AvroReaderParameterizedTest, RejectListWithUnmappedElement) {
+  CreateFileWithUnmappedColumn();
+  auto schema = std::make_shared<Schema>(std::vector<SchemaField>{
+      SchemaField::MakeOptional(
+          3, "tags",
+          std::make_shared<ListType>(SchemaField::MakeOptional(30, "element", string()))),
+  });
+  ReaderOptions options{
+      .path = temp_avro_file_,
+      .io = file_io_,
+      .projection = schema,
+      .name_mapping = NameMapping::Make({MappedField{.names = {"tags"}, .field_id = 3}})};
+  options.properties.Set(ReaderProperties::kAvroSkipDatum, skip_datum_);
+  auto reader = ReaderFactoryRegistry::Open(FileFormatType::kAvro, options);
+  ASSERT_THAT(reader, IsError(ErrorKind::kInvalidSchema));
+  EXPECT_THAT(reader, HasErrorMessage("Missing avro attribute: element-id"));
+}
 
 TEST_P(AvroReaderParameterizedTest, ReadsPartitionValuesOnlyForMissingFieldIds) {
   ASSERT_NO_FATAL_FAILURE(CreateSimpleAvroFile(R"([[1, "Alice"], [2, null]])"));
